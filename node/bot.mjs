@@ -82,6 +82,44 @@ async function placeOrder(body) {
   return out;
 }
 
+// predicted.gg caps each order at 10% of the symbol's last-minute traded
+// volume, so a tranche in a thin coin has to walk in under the cap: on a
+// volume_cap refusal, resend at 90% of the stated max quantity and repeat
+// until the tranche is filled or the sub-order budget runs out.
+async function buyNotional(symbol, price, targetUsd) {
+  let remaining = targetUsd;
+  for (let attempt = 0; attempt < 8 && remaining > 25; attempt++) {
+    try {
+      await placeOrder({
+        client_order_id: nextId(),
+        symbol: `${symbol}-USD`,
+        asset_class: "crypto",
+        side: "buy",
+        type: "market",
+        notional: remaining.toFixed(2),
+        time_in_force: "gtc",
+      });
+      remaining = 0;
+    } catch (err) {
+      const cap = /"max_qty":"([0-9.]+)"/.exec(err.message);
+      if (!cap) throw err;
+      const qty = Number(cap[1]) * 0.9;
+      await placeOrder({
+        client_order_id: nextId(),
+        symbol: `${symbol}-USD`,
+        asset_class: "crypto",
+        side: "buy",
+        type: "market",
+        qty: qty.toFixed(8),
+        time_in_force: "gtc",
+      });
+      remaining -= qty * price;
+      console.log(`${symbol} volume-capped, ~$${Math.max(0, remaining).toFixed(0)} of tranche left`);
+    }
+  }
+  return targetUsd - Math.max(0, remaining);
+}
+
 async function enter() {
   const account = await api("/v1/account");
   const equity = Number(account.equity);
@@ -95,24 +133,18 @@ async function enter() {
   }
   // Skip coins already rolling over hard in the last hour; momentum that has
   // flipped is just catching a falling knife with extra steps.
-  const picks = scored.filter((s) => s.r1 > -0.015 && s.score > 0).slice(0, TOP_N);
-  if (picks.length === 0) throw new Error("no positive-momentum picks");
-  const totalScore = picks.reduce((a, s) => a + s.score, 0);
+  const picks = scored.filter((s) => s.r1 > -0.015).slice(0, TOP_N);
+  if (picks.length === 0) throw new Error("no momentum picks");
+  // Relative momentum: tilt by rank, floored so the basket stays diversified
+  // even when only one or two coins have a positive absolute score.
+  const tilts = picks.map((s) => Math.max(0.25, s.score + 1.25));
+  const totalTilt = tilts.reduce((a, b) => a + b, 0);
   const budget = equity * TOTAL_FRAC;
-  for (const pick of picks) {
-    // Score-weighted, but no single coin above 40% of the basket.
-    const weight = Math.min(0.4, pick.score / totalScore);
+  for (const [i, pick] of picks.entries()) {
+    const weight = Math.min(0.4, tilts[i] / totalTilt);
     const notional = budget * weight;
     for (let t = 0; t < TRANCHES; t++) {
-      await placeOrder({
-        client_order_id: nextId(),
-        symbol: `${pick.symbol}-USD`,
-        asset_class: "crypto",
-        side: "buy",
-        type: "market",
-        notional: (notional / TRANCHES).toFixed(2),
-        time_in_force: "gtc",
-      });
+      await buyNotional(pick.symbol, pick.price, notional / TRANCHES);
     }
   }
   const after = await api("/v1/account");
